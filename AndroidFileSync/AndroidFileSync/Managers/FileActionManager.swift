@@ -872,12 +872,25 @@ class FileActionManager: ObservableObject {
         try await executePaste(items: allItems, operation: operation)
     }
 
+    /// What `executePaste` did: destinations written and per-item failures (by source path).
+    struct PasteOutcome {
+        var successDestinations: [String] = []
+        var failures: [(source: String, error: String)] = []
+        var cancelled = false
+    }
+
     /// Execute a resolved list of paste items.
+    /// - Parameter clearsClipboard: false when called for an automation request, which must not
+    ///   touch the user's clipboard.
+    @discardableResult
     private func executePaste(items: [(file: UnifiedFile, dest: String)],
-                              operation: ClipboardOperation) async throws {
+                              operation: ClipboardOperation,
+                              clearsClipboard: Bool = true) async throws -> PasteOutcome {
         guard !items.isEmpty else {
-            await MainActor.run { clipboard.removeAll(); clipboardOperation = .none }
-            return
+            if clearsClipboard {
+                await MainActor.run { clipboard.removeAll(); clipboardOperation = .none }
+            }
+            return PasteOutcome()
         }
 
         let n = items.count
@@ -888,6 +901,7 @@ class FileActionManager: ObservableObject {
 
         var successCount = 0
         var failedItems: [(name: String, error: String)] = []
+        var failedSources: [(source: String, error: String)] = []
         var successPaths: [String] = []
 
         if operation == .cut {
@@ -922,6 +936,7 @@ class FileActionManager: ObservableObject {
                     } catch {
                         print("\u{274C} Failed to paste \(file.name): \(error.localizedDescription)")
                         failedItems.append((file.name, error.localizedDescription))
+                        failedSources.append((file.path, error.localizedDescription))
                     }
                 }
             }
@@ -934,9 +949,9 @@ class FileActionManager: ObservableObject {
                         isPerformingAction = false
                         currentAction = ""
                         lastError = "Cancelled after \(successCount) of \(n) items"
-                        if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+                        if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
                     }
-                    return
+                    return PasteOutcome(successDestinations: successPaths, failures: failedSources, cancelled: true)
                 }
                 print("\u{1F4CB} Paste: copy '\(file.path)' \u{2192} '\(destFile)'")
                 do {
@@ -955,12 +970,13 @@ class FileActionManager: ObservableObject {
                             isPerformingAction = false
                             currentAction = ""
                             lastError = "Cancelled after \(successCount) of \(n) items"
-                            if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+                            if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
                         }
-                        return
+                        return PasteOutcome(successDestinations: successPaths, failures: failedSources, cancelled: true)
                     }
                     print("\u{274C} Failed to paste \(file.name): \(error.localizedDescription)")
                     failedItems.append((file.name, error.localizedDescription))
+                    failedSources.append((file.path, error.localizedDescription))
                 }
             }
         }
@@ -977,12 +993,106 @@ class FileActionManager: ObservableObject {
         await MainActor.run {
             isPerformingAction = false
             currentAction      = ""
-            if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+            if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
             if !failedItems.isEmpty {
                 lastError = "Failed to paste \(failedItems.count) item(s):\n"
                     + failedItems.map { "\($0.name): \($0.error)" }.joined(separator: "\n")
             }
         }
+        return PasteOutcome(successDestinations: successPaths, failures: failedSources)
+    }
+
+    // MARK: - Copy / Move without the clipboard (automation)
+
+    enum TransferConflictPolicy {
+        case fail       // abort before changing anything
+        case skip       // leave the conflicting item where it is
+        case keepBoth   // copy/move under a free "_copy" name
+    }
+
+    struct TransferResult {
+        var done: [(from: String, to: String)] = []
+        var skipped: [String] = []
+        var failed: [(path: String, error: String)] = []
+    }
+
+    /// Copies or moves `items` into `destinationPath` without using or clearing the user's
+    /// clipboard and without showing the conflict dialog. Never overwrites existing items.
+    func transferItems(_ items: [UnifiedFile], to destinationPath: String, move: Bool,
+                       onConflict policy: TransferConflictPolicy) async throws -> TransferResult {
+        var result = TransferResult()
+        guard !items.isEmpty else { return result }
+
+        let escapedDest = FileNameHelper.escapeForSingleQuotedShell(destinationPath)
+        let mkdir = await Shell.runAsync(ADBManager.getADBPath(),
+                                         args: ADBManager.deviceArgs(["shell", "mkdir -p '\(escapedDest)'"]))
+        guard mkdir.0 == 0 else {
+            throw NSError(domain: "Transfer", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Cannot create destination \(destinationPath): \(mkdir.2)"])
+        }
+
+        var ready: [(file: UnifiedFile, dest: String)] = []
+        var conflicts: [(file: UnifiedFile, dest: String)] = []
+
+        for file in items {
+            let baseDest = destinationPath.hasSuffix("/") ? destinationPath + file.name : destinationPath + "/" + file.name
+
+            if file.isDirectory && (destinationPath == file.path || destinationPath.hasPrefix(file.path + "/")) {
+                result.failed.append((file.path, "Cannot \(move ? "move" : "copy") a folder into itself."))
+                continue
+            }
+            if file.path == baseDest {
+                if move {
+                    result.skipped.append(file.path)   // already there
+                } else {
+                    let copyPath = await uniqueCopyPath(original: file.path, inDirectory: destinationPath,
+                                                        isDirectory: file.isDirectory)
+                    ready.append((file, copyPath))
+                }
+                continue
+            }
+            let escaped = FileNameHelper.escapeForSingleQuotedShell(baseDest)
+            let (_, out, _) = await Shell.runAsync(ADBManager.getADBPath(),
+                args: ADBManager.deviceArgs(["shell", "[ -e '\(escaped)' ] && echo 1 || echo 0"]))
+            if out.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+                conflicts.append((file, baseDest))
+            } else {
+                ready.append((file, baseDest))
+            }
+        }
+
+        if !conflicts.isEmpty {
+            switch policy {
+            case .fail:
+                let names = conflicts.map { $0.file.name }.joined(separator: ", ")
+                throw NSError(domain: "Transfer", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                    "Already in \(destinationPath): \(names). Nothing was \(move ? "moved" : "copied"). " +
+                    "Retry with onConflict skip or keep_both."])
+            case .skip:
+                result.skipped.append(contentsOf: conflicts.map { $0.file.path })
+            case .keepBoth:
+                for conflict in conflicts {
+                    let free = await uniqueCopyPath(original: conflict.dest, inDirectory: destinationPath,
+                                                    isDirectory: conflict.file.isDirectory)
+                    ready.append((conflict.file, free))
+                }
+            }
+        }
+
+        let outcome = try await executePaste(items: ready, operation: move ? .cut : .copy, clearsClipboard: false)
+        let failedSources = Set(outcome.failures.map { $0.source })
+        let written = Set(outcome.successDestinations)
+        for item in ready where written.contains(item.dest) && !failedSources.contains(item.file.path) {
+            result.done.append((item.file.path, item.dest))
+        }
+        result.failed.append(contentsOf: outcome.failures.map { (path: $0.source, error: $0.error) })
+        if outcome.cancelled {
+            let handled = Set(result.done.map { $0.from }).union(failedSources)
+            for item in ready where !handled.contains(item.file.path) {
+                result.failed.append((item.file.path, "Cancelled"))
+            }
+        }
+        return result
     }
     
     /// Generates a guaranteed-unique destination path for "Keep Both".

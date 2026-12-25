@@ -2051,33 +2051,6 @@ struct ContentView: View {
         }
     }
     
-    // MARK: - MCP Control
-
-    /// Exposes UI-backed actions to the local MCP control server (see ControlServer.swift).
-    /// Actions go through the same managers as the UI, so the file list refreshes as usual.
-    private func registerControlHandlers() {
-        let bridge = AppControlBridge.shared
-        bridge.statusProvider = {
-            AppControlBridge.Status(
-                connected: deviceManager.isConnected,
-                deviceName: deviceManager.deviceName,
-                deviceSerial: ADBManager.activeDeviceSerial,
-                connectionType: deviceManager.connectionType.rawValue,
-                currentPath: currentPath
-            )
-        }
-        bridge.renameHandler = { path, newName in
-            guard deviceManager.isConnected else { throw ControlError.notConnected }
-            let file = files.first(where: { $0.path == path })
-                ?? UnifiedFile(name: (path as NSString).lastPathComponent, path: path,
-                               isDirectory: false, size: 0)
-            let newPath = try await fileActionManager.renameFile(file, to: newName)
-            ADBManager.invalidateFolderSizeCache()
-            await loadFiles()
-            return newPath
-        }
-    }
-
     private func handleRename(_ file: UnifiedFile, newName: String) {
         Task {
             do {
@@ -2371,5 +2344,474 @@ struct IndeterminateProgressModifier: ViewModifier, Animatable {
                     offset = containerWidth * 0.7
                 }
             }
+    }
+}
+
+// MARK: - MCP Control (see Managers/ControlServer.swift and mcp-server/)
+
+extension ContentView {
+    /// Exposes UI-backed actions to the local MCP control server. Actions run through the
+    /// same managers as the UI, so the file list, progress and error alerts stay in sync.
+    /// Nothing here overwrites existing items or deletes permanently.
+    private func registerControlHandlers() {
+        let bridge = AppControlBridge.shared
+
+        // ── Browse ────────────────────────────────────────────────────────────
+        bridge.register("GET", "/v1/status") { _ in
+            ControlStatusResponse(apiVersion: ControlServer.apiVersion, appVersion: ControlServer.appVersion,
+                                  ready: true, device: controlDeviceStatus())
+        }
+
+        bridge.register("POST", "/v1/list") { body in
+            let req = try ControlJSON.decode(ControlListRequest.self, from: body,
+                                             usage: #"{"path": "/sdcard/Download", "includeHidden": false}"#)
+            try requireControlDevice()
+            let path = try ControlValidation.devicePath(req.path)
+            let entries = try await ControlDevice.list(path, includeHidden: req.includeHidden ?? false)
+            return ControlListResponse(path: path, count: entries.count, entries: entries)
+        }
+
+        bridge.register("POST", "/v1/open-folder") { body in
+            let req = try ControlJSON.decode(ControlPathRequest.self, from: body, usage: #"{"path": "/sdcard/DCIM"}"#)
+            try requireControlDevice()
+            let path = try ControlValidation.devicePath(req.path)
+            let kind = await ControlDevice.kind(of: path)
+            guard kind.exists else { throw ControlError(httpStatus: 404, code: "not_found", message: "\(path) does not exist on the device.") }
+            guard kind.isDirectory else { throw ControlError.badRequest("\(path) is a file, not a folder.") }
+            activeAppFilter = nil
+            if path != currentPath { navigateTo(path) }
+            return ControlCurrentPathResponse(currentPath: path)
+        }
+
+        bridge.register("GET", "/v1/selection") { _ in
+            let items = files.filter { selectedFiles.contains($0.id) }.map(controlEntry)
+            return ControlSelectionResponse(currentPath: currentPath, items: items)
+        }
+
+        // ── Rename ────────────────────────────────────────────────────────────
+        bridge.register("POST", "/v1/rename") { body in
+            let req = try ControlJSON.decode(ControlRenameRequest.self, from: body,
+                                             usage: #"{"path": "/sdcard/a.txt", "newName": "b.txt"}"#)
+            try requireControlDevice()
+            let path = try ControlValidation.devicePath(req.path)
+            try ControlValidation.ensureModifiable(path)
+            let newName = try ControlValidation.fileName(req.newName)
+            let file = try await controlFile(at: path)
+            let newPath = try await fileActionManager.renameFile(file, to: newName)
+            await refreshAfterControlAction()
+            return ControlRenameResponse(oldPath: path, newPath: newPath)
+        }
+
+        bridge.register("POST", "/v1/batch-rename") { body in
+            let req = try ControlJSON.decode(ControlBatchRenameRequest.self, from: body,
+                                             usage: #"{"renames": [{"path": "/sdcard/a.jpg", "newName": "b.jpg"}]}"#)
+            try requireControlDevice()
+            guard let raw = req.renames, !raw.isEmpty else { throw ControlError.badRequest("`renames` must list at least one item.") }
+            guard raw.count <= ControlLimits.maxRenames else {
+                throw ControlError.badRequest("At most \(ControlLimits.maxRenames) renames per request.")
+            }
+
+            // Validate the whole plan before touching anything.
+            var plan: [(path: String, newName: String, newPath: String)] = []
+            var sources = Set<String>()
+            var targets = Set<String>()
+            for item in raw {
+                let path = try ControlValidation.devicePath(item.path)
+                try ControlValidation.ensureModifiable(path)
+                let newName = try ControlValidation.fileName(item.newName)
+                let newPath = ControlValidation.join((path as NSString).deletingLastPathComponent, newName)
+                guard sources.insert(path).inserted else { throw ControlError.badRequest("\(path) is listed twice.") }
+                if newPath == path { continue }
+                guard targets.insert(newPath).inserted else {
+                    throw ControlError.badRequest("Two items would both become \(newPath).")
+                }
+                plan.append((path, newName, newPath))
+            }
+            if let chained = plan.first(where: { sources.contains($0.newPath) }) {
+                throw ControlError.badRequest("\(chained.newPath) is itself being renamed. Renames that depend on each " +
+                                              "other (like swapping names) must be done in two passes via temporary names.")
+            }
+
+            var renamed: [ControlRenameResponse] = []
+            var failed: [ControlFailure] = []
+            for item in plan {
+                do {
+                    let file = try await controlFile(at: item.path)
+                    let newPath = try await fileActionManager.renameFile(file, to: item.newName)
+                    renamed.append(ControlRenameResponse(oldPath: item.path, newPath: newPath))
+                } catch {
+                    failed.append(ControlFailure(item: item.path, error: controlMessage(error)))
+                }
+            }
+            await refreshAfterControlAction()
+            return ControlBatchRenameResponse(renamed: renamed, failed: failed)
+        }
+
+        // ── File operations ───────────────────────────────────────────────────
+        bridge.register("POST", "/v1/create-folder") { body in
+            let req = try ControlJSON.decode(ControlCreateFolderRequest.self, from: body,
+                                             usage: #"{"parentPath": "/sdcard", "name": "New Folder"}"#)
+            try requireControlDevice()
+            let parent = try ControlValidation.devicePath(req.parentPath)
+            let name = try ControlValidation.fileName(req.name, field: "name")
+            let parentKind = await ControlDevice.kind(of: parent)
+            guard parentKind.exists, parentKind.isDirectory else {
+                throw ControlError(httpStatus: 404, code: "not_found", message: "Folder \(parent) does not exist on the device.")
+            }
+            let fullPath = ControlValidation.join(parent, name)
+            if await ControlDevice.exists(fullPath) {
+                throw ControlError(httpStatus: 409, code: "already_exists", message: "\(fullPath) already exists.")
+            }
+            try await fileActionManager.createFolder(at: parent, name: name)
+            await refreshAfterControlAction()
+            return ControlCreatedResponse(path: fullPath)
+        }
+
+        bridge.register("POST", "/v1/trash") { body in
+            let req = try ControlJSON.decode(ControlPathsRequest.self, from: body, usage: #"{"paths": ["/sdcard/a.txt"]}"#)
+            try requireControlDevice()
+            let paths = try ControlValidation.devicePaths(req.paths)
+            for path in paths { try ControlValidation.ensureModifiable(path) }
+
+            var failed: [ControlFailure] = []
+            var targets: [UnifiedFile] = []
+            for path in paths {
+                do { targets.append(try await controlFile(at: path)) } catch {
+                    failed.append(ControlFailure(item: path, error: controlMessage(error)))
+                }
+            }
+            if !targets.isEmpty {
+                try await fileActionManager.deleteFiles(targets, permanent: false)
+            }
+            // deleteFiles records per-item errors instead of throwing: verify on the device.
+            var trashed: [String] = []
+            for file in targets {
+                if await ControlDevice.exists(file.path) {
+                    failed.append(ControlFailure(item: file.path, error: "Could not move to Trash."))
+                } else {
+                    trashed.append(file.path)
+                }
+            }
+            await refreshAfterControlAction()
+            return ControlTrashResponse(trashed: trashed, failed: failed)
+        }
+
+        bridge.register("GET", "/v1/trash") { _ in
+            let items = fileActionManager.trashedItems.map {
+                ControlTrashItem(id: $0.id.uuidString, name: $0.name, originalPath: $0.originalPath,
+                                 isDirectory: $0.isDirectory, deletedAt: $0.deletedAt.formatted(.iso8601))
+            }
+            return ControlTrashListResponse(items: items)
+        }
+
+        bridge.register("POST", "/v1/restore") { body in
+            let req = try ControlJSON.decode(ControlIdsRequest.self, from: body, usage: #"{"ids": ["<id from list_trash>"]}"#)
+            try requireControlDevice()
+            guard let ids = req.ids, !ids.isEmpty else { throw ControlError.badRequest("`ids` must list at least one Trash item id.") }
+            guard ids.count <= ControlLimits.maxPaths else { throw ControlError.badRequest("At most \(ControlLimits.maxPaths) ids per request.") }
+
+            var restored: [ControlRestoreResponse.Restored] = []
+            var failed: [ControlFailure] = []
+            for id in ids {
+                guard let item = fileActionManager.trashedItems.first(where: { $0.id.uuidString.caseInsensitiveCompare(id) == .orderedSame }) else {
+                    failed.append(ControlFailure(item: id, error: "Not in the app's Trash."))
+                    continue
+                }
+                // mv onto an existing folder would nest the item inside it; refuse instead.
+                if await ControlDevice.exists(item.originalPath) {
+                    failed.append(ControlFailure(item: id, error: "\(item.originalPath) already exists. Rename or move it first."))
+                    continue
+                }
+                do {
+                    try await fileActionManager.restoreFile(item)
+                    restored.append(.init(id: id, path: item.originalPath))
+                } catch {
+                    failed.append(ControlFailure(item: id, error: controlMessage(error)))
+                }
+            }
+            await refreshAfterControlAction()
+            return ControlRestoreResponse(restored: restored, failed: failed)
+        }
+
+        for move in [false, true] {
+            bridge.register("POST", move ? "/v1/move" : "/v1/copy") { body in
+                let req = try ControlJSON.decode(ControlTransferRequest.self, from: body,
+                                                 usage: #"{"paths": ["/sdcard/a.txt"], "destination": "/sdcard/Documents", "onConflict": "fail"}"#)
+                try requireControlDevice()
+                let paths = try ControlValidation.devicePaths(req.paths)
+                if move { for path in paths { try ControlValidation.ensureModifiable(path) } }
+                let destination = try ControlValidation.devicePath(req.destination)
+                let policy = try ControlConflictPolicy.parse(req.onConflict, allowed: [.fail, .skip, .keepBoth])
+
+                var items: [UnifiedFile] = []
+                var failed: [ControlFailure] = []
+                for path in paths {
+                    do { items.append(try await controlFile(at: path)) } catch {
+                        failed.append(ControlFailure(item: path, error: controlMessage(error)))
+                    }
+                }
+                let managerPolicy: FileActionManager.TransferConflictPolicy
+                switch policy {
+                case .fail: managerPolicy = .fail
+                case .skip: managerPolicy = .skip
+                case .keepBoth: managerPolicy = .keepBoth
+                }
+                let result = try await fileActionManager.transferItems(items, to: destination, move: move,
+                                                                        onConflict: managerPolicy)
+                await refreshAfterControlAction()
+                return ControlTransferResponse(
+                    done: result.done.map { ControlMove(from: $0.from, to: $0.to) },
+                    skipped: result.skipped,
+                    failed: failed + result.failed.map { ControlFailure(item: $0.path, error: $0.error) }
+                )
+            }
+        }
+
+        // ── Transfers between Mac and device ──────────────────────────────────
+        bridge.register("POST", "/v1/download") { body in
+            let req = try ControlJSON.decode(ControlDownloadRequest.self, from: body,
+                                             usage: #"{"paths": ["/sdcard/DCIM/Camera"], "localDirectory": "~/Downloads", "onConflict": "fail"}"#)
+            try requireControlDevice()
+            let paths = try ControlValidation.devicePaths(req.paths)
+            let localDirectory = try ControlValidation.localPath(req.localDirectory, field: "localDirectory")
+            let policy = try ControlConflictPolicy.parse(req.onConflict, allowed: [.fail, .skip])
+            return try await queueControlDownload(paths: paths, localDirectory: localDirectory, policy: policy)
+        }
+
+        bridge.register("POST", "/v1/upload") { body in
+            let req = try ControlJSON.decode(ControlUploadRequest.self, from: body,
+                                             usage: #"{"localPaths": ["~/Desktop/a.pdf"], "destination": "/sdcard/Download", "onConflict": "fail"}"#)
+            try requireControlDevice()
+            guard let raw = req.localPaths, !raw.isEmpty else { throw ControlError.badRequest("`localPaths` must list at least one Mac path.") }
+            guard raw.count <= ControlLimits.maxPaths else { throw ControlError.badRequest("At most \(ControlLimits.maxPaths) paths per request.") }
+            let localPaths = try raw.map { try ControlValidation.localPath($0, field: "localPaths") }
+            let destination = try ControlValidation.devicePath(req.destination)
+            let policy = try ControlConflictPolicy.parse(req.onConflict, allowed: [.fail, .skip])
+            return try await queueControlUpload(localPaths: localPaths, destination: destination, policy: policy)
+        }
+
+        bridge.register("GET", "/v1/transfers") { _ in
+            ControlTransfersResponse(
+                downloads: .init(active: downloadManager.isBatchDownloading, completed: downloadManager.batchCompleted,
+                                 total: downloadManager.batchTotal, scanning: downloadManager.isScanning),
+                uploads: .init(active: uploadManager.isBatchUploading, completed: uploadManager.batchCompleted,
+                               total: uploadManager.batchTotal, scanning: uploadManager.isPreparing)
+            )
+        }
+    }
+
+    // MARK: Helpers
+
+    private func controlDeviceStatus() -> ControlDeviceStatus {
+        ControlDeviceStatus(
+            connected: deviceManager.isConnected,
+            deviceName: deviceManager.deviceName,
+            deviceSerial: ADBManager.activeDeviceSerial,
+            connectionType: deviceManager.connectionType.rawValue,
+            currentPath: currentPath,
+            selectionCount: selectedFiles.count
+        )
+    }
+
+    private func requireControlDevice() throws {
+        guard deviceManager.isConnected else { throw ControlError.notConnected }
+    }
+
+    private func controlEntry(_ file: UnifiedFile) -> ControlEntry {
+        ControlEntry(name: file.name, path: file.path, isDirectory: file.isDirectory, size: file.size,
+                     modified: file.modificationDate)
+    }
+
+    /// The item at `path`, from the visible list when possible, otherwise probed on the device.
+    private func controlFile(at path: String) async throws -> UnifiedFile {
+        if let known = files.first(where: { $0.path == path }) { return known }
+        let kind = await ControlDevice.kind(of: path)
+        guard kind.exists else {
+            throw ControlError(httpStatus: 404, code: "not_found", message: "\(path) does not exist on the device.")
+        }
+        var size: UInt64 = 0
+        if !kind.isDirectory { size = await ControlDevice.size(of: path) }
+        return UnifiedFile(name: (path as NSString).lastPathComponent, path: path, isDirectory: kind.isDirectory, size: size)
+    }
+
+    private func controlMessage(_ error: Error) -> String {
+        (error as? ControlError)?.message ?? error.localizedDescription
+    }
+
+    private func refreshAfterControlAction() async {
+        ADBManager.invalidateFolderSizeCache()
+        await loadFiles()
+    }
+
+    /// Plans a download the same way the Download button does, but never shows the
+    /// "file exists" dialog: conflicts are resolved by `policy` (fail or skip) up front.
+    private func queueControlDownload(paths: [String], localDirectory: String,
+                                      policy: ControlConflictPolicy) async throws -> ControlQueueResponse {
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        if fm.fileExists(atPath: localDirectory, isDirectory: &isDir) {
+            guard isDir.boolValue else { throw ControlError.badRequest("\(localDirectory) is a file, not a folder.") }
+        } else {
+            try fm.createDirectory(atPath: localDirectory, withIntermediateDirectories: true)
+        }
+
+        var plan: [(devicePath: String, fileName: String, fileSize: UInt64, localPath: String)] = []
+        var failed: [ControlFailure] = []
+        var folderNames: [String] = []
+
+        for path in paths {
+            let file: UnifiedFile
+            do { file = try await controlFile(at: path) } catch {
+                failed.append(ControlFailure(item: path, error: controlMessage(error)))
+                continue
+            }
+            if file.isDirectory {
+                downloadManager.isScanning = true
+                downloadManager.scanningFolderName = file.name
+                do {
+                    let tree = try await ADBManager.listAllFilesRecursively(path: file.path)
+                    let base = ControlValidation.join(localDirectory, file.name)
+                    for entry in tree {
+                        plan.append((entry.devicePath, (entry.relativePath as NSString).lastPathComponent, entry.size,
+                                     ControlValidation.join(base, entry.relativePath)))
+                    }
+                    folderNames.append(file.name)
+                } catch {
+                    failed.append(ControlFailure(item: path, error: "Could not scan folder: \(controlMessage(error))"))
+                }
+                downloadManager.isScanning = false
+                downloadManager.scanningFolderName = ""
+            } else {
+                plan.append((file.path, file.name, file.size, ControlValidation.join(localDirectory, file.name)))
+            }
+        }
+
+        // Two requested items landing on the same Mac path: keep the first.
+        var seen = Set<String>()
+        plan = plan.filter { item in
+            if seen.insert(item.localPath).inserted { return true }
+            failed.append(ControlFailure(item: item.devicePath, error: "Another requested item is also saved as \(item.localPath)."))
+            return false
+        }
+
+        let conflicts = plan.filter { fm.fileExists(atPath: $0.localPath) }.map { $0.localPath }
+        if !conflicts.isEmpty {
+            if policy == .fail {
+                let shown = conflicts.prefix(10).joined(separator: ", ")
+                throw ControlError(httpStatus: 409, code: "already_exists", message:
+                    "\(conflicts.count) file(s) already exist on the Mac (\(shown)\(conflicts.count > 10 ? ", …" : "")). " +
+                    "Nothing was downloaded. Retry with onConflict skip, or choose another folder.")
+            }
+            let conflictSet = Set(conflicts)
+            plan.removeAll { conflictSet.contains($0.localPath) }
+        }
+
+        for item in plan {
+            try? fm.createDirectory(atPath: (item.localPath as NSString).deletingLastPathComponent,
+                                    withIntermediateDirectories: true)
+        }
+        if !plan.isEmpty {
+            if !folderNames.isEmpty {
+                downloadManager.currentFolderName = folderNames.count == 1 ? folderNames[0] : "\(folderNames.count) folders"
+            }
+            await downloadManager.downloadMultipleFiles(files: plan)
+        }
+        return ControlQueueResponse(queuedCount: plan.count, totalBytes: plan.reduce(0) { $0 + $1.fileSize },
+                                    skipped: conflicts.count > 0 && policy == .skip ? conflicts : [],
+                                    failed: failed, sample: Array(plan.prefix(50).map { $0.localPath }))
+    }
+
+    /// Plans an upload the same way drag-and-drop does (`handleUpload`), but uploads to
+    /// `destination` and resolves conflicts by `policy` instead of showing a dialog.
+    private func queueControlUpload(localPaths: [String], destination: String,
+                                    policy: ControlConflictPolicy) async throws -> ControlQueueResponse {
+        let destKind = await ControlDevice.kind(of: destination)
+        if destKind.exists && !destKind.isDirectory {
+            throw ControlError.badRequest("\(destination) is a file, not a folder.")
+        }
+
+        let fm = FileManager.default
+        var items: [(localPath: String, fileName: String, fileSize: UInt64, devicePath: String)] = []
+        var remoteDirs: Set<String> = destKind.exists ? [] : [destination]
+        var failed: [ControlFailure] = []
+
+        for local in localPaths {
+            var isDir: ObjCBool = false
+            guard fm.fileExists(atPath: local, isDirectory: &isDir) else {
+                failed.append(ControlFailure(item: local, error: "Not found on the Mac."))
+                continue
+            }
+            let url = URL(fileURLWithPath: local)
+            if isDir.boolValue {
+                let remoteBase = ControlValidation.join(destination, url.lastPathComponent)
+                remoteDirs.insert(remoteBase)
+                guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
+                    failed.append(ControlFailure(item: local, error: "Cannot read folder."))
+                    continue
+                }
+                for case let fileURL as URL in enumerator {
+                    guard let rv = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                          rv.isRegularFile == true else { continue }
+                    let relative = String(fileURL.path.dropFirst(url.path.count + 1))
+                    let remoteDir = (ControlValidation.join(remoteBase, relative) as NSString).deletingLastPathComponent
+                    remoteDirs.insert(remoteDir)
+                    items.append((fileURL.path, fileURL.lastPathComponent, UInt64(rv.fileSize ?? 0), remoteDir))
+                }
+            } else {
+                let size = (try? fm.attributesOfItem(atPath: local)[.size] as? UInt64) ?? 0
+                items.append((local, url.lastPathComponent, size, destination))
+            }
+        }
+
+        func fullDevicePath(_ item: (localPath: String, fileName: String, fileSize: UInt64, devicePath: String)) -> String {
+            ControlValidation.join(item.devicePath, FileNameHelper.getSafeFilename(item.fileName).safe)
+        }
+
+        // Conflict check on the device, in chunks (same approach as handleUpload).
+        var conflicting = Set<String>()
+        let allDevicePaths = items.map(fullDevicePath)
+        for start in stride(from: 0, to: allDevicePaths.count, by: 50) {
+            let chunk = allDevicePaths[start..<min(start + 50, allDevicePaths.count)]
+            let checks = chunk.map { path -> String in
+                let escaped = FileNameHelper.escapeForSingleQuotedShell(path)
+                return "[ -e '\(escaped)' ] && echo '\(escaped)'"
+            }.joined(separator: "; ")
+            let (_, out, _) = await Shell.runAsync(ADBManager.getADBPath(), args: ADBManager.deviceArgs(["shell", checks + "; true"]))
+            for line in out.split(separator: "\n") {
+                let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !path.isEmpty { conflicting.insert(path) }
+            }
+        }
+        var skipped: [String] = []
+        if !conflicting.isEmpty {
+            if policy == .fail {
+                let shown = conflicting.sorted().prefix(10).joined(separator: ", ")
+                throw ControlError(httpStatus: 409, code: "already_exists", message:
+                    "\(conflicting.count) file(s) already exist on the device (\(shown)\(conflicting.count > 10 ? ", …" : "")). " +
+                    "Nothing was uploaded. Retry with onConflict skip, or choose another folder.")
+            }
+            skipped = conflicting.sorted()
+            items.removeAll { conflicting.contains(fullDevicePath($0)) }
+        }
+
+        let totalBytes = items.reduce(UInt64(0)) { $0 + $1.fileSize }
+        let root = AndroidStorageAccess.storageRoot(for: destination)
+            ?? "/" + destination.split(separator: "/").prefix(2).joined(separator: "/")
+        if let stats = deviceManager.storageStats[root] {
+            let free = stats.totalBytes > stats.usedBytes ? UInt64(stats.totalBytes - stats.usedBytes) : 0
+            if totalBytes > free {
+                let fmt = { (bytes: UInt64) in ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file) }
+                throw ControlError(httpStatus: 422, code: "insufficient_storage", message:
+                    "Upload needs \(fmt(totalBytes)) but only \(fmt(free)) is free on the device. Nothing was uploaded.")
+            }
+        }
+
+        if !items.isEmpty {
+            if !remoteDirs.isEmpty { await ADBManager.batchCreateFolders(paths: Array(remoteDirs)) }
+            uploadManager.enqueueFiles(files: items)
+            await refreshAfterControlAction()
+        }
+        return ControlQueueResponse(queuedCount: items.count, totalBytes: totalBytes, skipped: skipped,
+                                    failed: failed, sample: Array(items.prefix(50).map(fullDevicePath)))
     }
 }
