@@ -47,7 +47,8 @@ class UpdateChecker: ObservableObject {
         objectWillChange.send()
     }
 
-    private let repoOwner = "Santosh7017"
+    // This fork's releases. Upstream (Santosh7017) builds would replace the app and drop MCP control.
+    private let repoOwner = "buzzzzzboy"
     private let repoName = "AndroidFileSync"
 
     var currentVersion: String {
