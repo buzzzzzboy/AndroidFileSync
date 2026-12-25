@@ -1,6 +1,6 @@
 {
   "name": "androidfilesync-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "MCP server that drives the AndroidFileSync macOS app (rename files on a connected Android device).",
   "type": "module",
   "license": "SEE LICENSE IN ../LICENSE",

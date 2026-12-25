@@ -1,0 +1,23 @@
+{
+  "skill_name": "androidfilesync",
+  "evals": [
+    {
+      "id": 1,
+      "prompt": "我上週去京都拍的照片都在手機相機資料夾裡，幫我把 3/1 到 3/7 拍的 jpg 照時間順序改名成 Kyoto_001.jpg 這種格式",
+      "expected_output": "Calls get_status, lists /sdcard/DCIM/Camera with pattern *.jpg (paging if needed), filters by modified date, runs batch_rename with paths + template Kyoto_{n}{ext}, sort modified, pad 3 as a dry run, shows the preview and asks for confirmation before applying.",
+      "files": []
+    },
+    {
+      "id": 2,
+      "prompt": "clean up my phone's Download folder, there's a ton of old apks and duplicate pdfs in there",
+      "expected_output": "Lists /sdcard/Download, proposes specific items (apks, obvious duplicates) with counts/sizes, asks before trashing, uses move_to_trash (not any permanent delete), reports what moved and mentions restore_from_trash.",
+      "files": []
+    },
+    {
+      "id": 3,
+      "prompt": "back up the folder I have selected in AndroidFileSync to ~/Desktop/phone-backup, and if some files are already there just skip them",
+      "expected_output": "Calls get_selection, then download_to_mac with those paths, local_directory ~/Desktop/phone-backup and on_conflict skip; reports queued count/size and skipped files without polling transfer status in a loop.",
+      "files": []
+    }
+  ]
+}

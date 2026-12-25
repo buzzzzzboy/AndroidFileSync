@@ -118,9 +118,26 @@ export function createAppClient({ env = process.env, timeoutMs = 60_000, fetchIm
   }
 
   return {
-    /** GET /v1/status */
+    // Browse
     status: () => request('GET', '/v1/status'),
-    /** POST /v1/rename → { oldPath, newPath } */
+    list: (path, includeHidden = false) => request('POST', '/v1/list', { path, includeHidden }),
+    openFolder: (path) => request('POST', '/v1/open-folder', { path }),
+    selection: () => request('GET', '/v1/selection'),
+    // Rename
     rename: (path, newName) => request('POST', '/v1/rename', { path, newName }),
+    batchRename: (renames) => request('POST', '/v1/batch-rename', { renames }),
+    // File operations
+    createFolder: (parentPath, name) => request('POST', '/v1/create-folder', { parentPath, name }),
+    trash: (paths) => request('POST', '/v1/trash', { paths }),
+    listTrash: () => request('GET', '/v1/trash'),
+    restore: (ids) => request('POST', '/v1/restore', { ids }),
+    copy: (paths, destination, onConflict) => request('POST', '/v1/copy', { paths, destination, onConflict }),
+    move: (paths, destination, onConflict) => request('POST', '/v1/move', { paths, destination, onConflict }),
+    // Transfers
+    download: (paths, localDirectory, onConflict) =>
+      request('POST', '/v1/download', { paths, localDirectory, onConflict }),
+    upload: (localPaths, destination, onConflict) =>
+      request('POST', '/v1/upload', { localPaths, destination, onConflict }),
+    transfers: () => request('GET', '/v1/transfers'),
   };
 }

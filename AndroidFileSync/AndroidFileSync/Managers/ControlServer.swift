@@ -13,9 +13,8 @@
 //  - Off by default. Enable from the app menu ("Allow MCP Control") or with
 //      defaults write com.santosh.AndroidFileSync1 mcpControlEnabled -bool true
 //
-//  Routes (JSON in, JSON out):
-//    GET  /v1/status                                  → app / device state
-//    POST /v1/rename  {"path": "...", "newName": "..."} → {"oldPath", "newPath"}
+//  Routes (JSON in, JSON out) are registered by ContentView (see `registerControlHandlers`);
+//  wire types live in ControlAPI.swift. `GET /v1/status` answers even before the window is up.
 //
 
 import Foundation
@@ -24,25 +23,42 @@ import Security
 
 // MARK: - Bridge to live UI state
 
+/// A route handler: receives the raw JSON body, returns a value to encode as the reply.
+typealias ControlHandler = @MainActor (_ body: Data) async throws -> any Encodable
+
 /// ContentView owns the managers and the current folder, so it registers the handlers
 /// that the control server calls. Running actions through the same managers as the UI
 /// keeps the file list, progress text and error state in sync.
 final class AppControlBridge {
     static let shared = AppControlBridge()
 
-    nonisolated struct Status: Encodable, Sendable {
-        let connected: Bool
-        let deviceName: String
-        let deviceSerial: String?
-        let connectionType: String
-        let currentPath: String
+    /// Keyed by "METHOD /path", e.g. "POST /v1/rename".
+    private(set) var routes: [String: ControlHandler] = [:]
+
+    func register(_ method: String, _ path: String, _ handler: @escaping ControlHandler) {
+        routes["\(method) \(path)"] = handler
     }
 
-    var statusProvider: (() -> Status)?
-    /// Renames the item at `path` to `newName` (same folder) and returns the new path.
-    var renameHandler: ((_ path: String, _ newName: String) async throws -> String)?
+    func handler(method: String, path: String) -> ControlHandler? {
+        routes["\(method) \(path)"]
+    }
+
+    func hasRoute(path: String) -> Bool {
+        routes.keys.contains { $0.hasSuffix(" " + path) }
+    }
 
     private init() {}
+}
+
+/// Decodes a JSON request body, turning decoding errors into a 400 with a usage hint.
+nonisolated enum ControlJSON {
+    static func decode<T: Decodable>(_ type: T.Type, from body: Data, usage: String) throws -> T {
+        do {
+            return try JSONDecoder().decode(T.self, from: body.isEmpty ? Data("{}".utf8) : body)
+        } catch {
+            throw ControlError.badRequest("Body must be JSON: \(usage)")
+        }
+    }
 }
 
 // MARK: - Errors
@@ -83,24 +99,25 @@ nonisolated enum ControlValidation {
         }
         guard !path.contains("\0") else { throw ControlError.badRequest("`path` contains a NUL byte.") }
         while path.count > 1 && path.hasSuffix("/") { path.removeLast() }
-        guard path != "/" else { throw ControlError.badRequest("Cannot rename the root directory.") }
+        guard path != "/" else { throw ControlError.badRequest("`path` cannot be the root directory.") }
         let components = path.split(separator: "/")
         guard !components.contains("..") && !components.contains(".") else {
             throw ControlError.badRequest("`path` must not contain '.' or '..' components.")
         }
-        return path
+        // Collapse "//" so checks like ensureModifiable see the canonical form.
+        return "/" + components.joined(separator: "/")
     }
 
     /// Validates a new file name: a single path component, never a path.
-    static func fileName(_ raw: String?) throws -> String {
+    static func fileName(_ raw: String?, field: String = "newName") throws -> String {
         let name = (raw ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !name.isEmpty else { throw ControlError.badRequest("`newName` cannot be empty.") }
+        guard !name.isEmpty else { throw ControlError.badRequest("`\(field)` cannot be empty.") }
         guard !name.contains("/") else {
-            throw ControlError.badRequest("`newName` must be a name, not a path (no '/'). Renaming never moves an item.")
+            throw ControlError.badRequest("`\(field)` must be a name, not a path (no '/').")
         }
-        guard !name.contains("\0") else { throw ControlError.badRequest("`newName` contains a NUL byte.") }
-        guard name != "." && name != ".." else { throw ControlError.badRequest("`newName` cannot be '.' or '..'.") }
-        guard name.utf8.count <= 255 else { throw ControlError.badRequest("`newName` is longer than 255 bytes.") }
+        guard !name.contains("\0") else { throw ControlError.badRequest("`\(field)` contains a NUL byte.") }
+        guard name != "." && name != ".." else { throw ControlError.badRequest("`\(field)` cannot be '.' or '..'.") }
+        guard name.utf8.count <= 255 else { throw ControlError.badRequest("`\(field)` is longer than 255 bytes.") }
         return name
     }
 }
@@ -116,7 +133,7 @@ final class ControlServer {
     nonisolated static let apiVersion = 1
 
     private static let maxHeaderBytes = 16 * 1024
-    private static let maxBodyBytes = 64 * 1024
+    private static let maxBodyBytes = 1024 * 1024
 
     private var listener: NWListener?
     private var token = ""
@@ -165,6 +182,12 @@ final class ControlServer {
         }
     }
 
+    /// Used at quit: a duplicate instance that never started must not delete the running
+    /// instance's discovery file.
+    func stopIfRunning() {
+        if listener != nil { stop() }
+    }
+
     func stop() {
         listener?.cancel()
         listener = nil
@@ -200,7 +223,7 @@ final class ControlServer {
                 "token": token,
                 "pid": Int(ProcessInfo.processInfo.processIdentifier),
                 "apiVersion": Self.apiVersion,
-                "appVersion": Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown",
+                "appVersion": Self.appVersion,
             ]
             let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
             // Remove first so the file is always (re)created with 0600, never briefly world-readable.
@@ -266,77 +289,39 @@ final class ControlServer {
             return .error(.unauthorized)
         }
 
+        let bridge = AppControlBridge.shared
         do {
-            switch request.path {
-            case "/v1/status":
-                guard request.method == "GET" else { throw ControlError.methodNotAllowed }
-                return try .json(status())
-            case "/v1/rename":
-                guard request.method == "POST" else { throw ControlError.methodNotAllowed }
-                return try await rename(request)
-            default:
-                throw ControlError.notFound
+            guard let handler = bridge.handler(method: request.method, path: request.path) else {
+                if request.method == "GET" && request.path == "/v1/status" {
+                    // The window has not registered its handlers yet.
+                    return try .json(ControlStatusResponse(apiVersion: Self.apiVersion, appVersion: Self.appVersion,
+                                                           ready: false, device: nil))
+                }
+                if bridge.hasRoute(path: request.path) { throw ControlError.methodNotAllowed }
+                throw bridge.routes.isEmpty ? ControlError.unavailable : ControlError.notFound
             }
+            AppLogger.log("🤖 [MCPControl] \(request.method) \(request.path)")
+            let result = try await handler(request.body)
+            return try .json(result)
         } catch let error as ControlError {
             return .error(error)
         } catch {
-            return .error(ControlError(httpStatus: 500, code: "internal", message: error.localizedDescription))
+            return .error(Self.mapError(error))
         }
     }
 
-    private nonisolated struct StatusResponse: Encodable {
-        let ok = true
-        let apiVersion = ControlServer.apiVersion
-        let appVersion: String
-        let ready: Bool
-        let device: AppControlBridge.Status?
+    static var appVersion: String {
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown"
     }
 
-    private func status() -> StatusResponse {
-        let device = AppControlBridge.shared.statusProvider?()
-        return StatusResponse(
-            appVersion: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "unknown",
-            ready: device != nil,
-            device: device
-        )
-    }
-
-    private nonisolated struct RenameRequest: Decodable {
-        let path: String?
-        let newName: String?
-    }
-
-    private nonisolated struct RenameResponse: Encodable {
-        let ok = true
-        let oldPath: String
-        let newPath: String
-    }
-
-    private func rename(_ request: ControlHTTPRequest) async throws -> ControlHTTPResponse {
-        let body: RenameRequest
-        do {
-            body = try JSONDecoder().decode(RenameRequest.self, from: request.body)
-        } catch {
-            throw ControlError.badRequest("Body must be JSON: {\"path\": \"/sdcard/...\", \"newName\": \"...\"}.")
+    /// Maps manager errors (NSError) to API errors. Code 2 in the "Rename" / "Transfer"
+    /// domains means the target name is already taken.
+    private static func mapError(_ error: Error) -> ControlError {
+        let nsError = error as NSError
+        if (nsError.domain == "Rename" || nsError.domain == "Transfer") && nsError.code == 2 {
+            return ControlError(httpStatus: 409, code: "already_exists", message: nsError.localizedDescription)
         }
-        let path = try ControlValidation.devicePath(body.path)
-        let newName = try ControlValidation.fileName(body.newName)
-
-        guard let handler = AppControlBridge.shared.renameHandler else { throw ControlError.unavailable }
-        AppLogger.log("🤖 [MCPControl] rename \(path) → \(newName)")
-        do {
-            let newPath = try await handler(path, newName)
-            return try .json(RenameResponse(oldPath: path, newPath: newPath))
-        } catch let error as ControlError {
-            throw error
-        } catch {
-            let nsError = error as NSError
-            // FileActionManager uses domain "Rename": 1 = empty name, 2 = target exists.
-            if nsError.domain == "Rename" && nsError.code == 2 {
-                throw ControlError(httpStatus: 409, code: "already_exists", message: nsError.localizedDescription)
-            }
-            throw ControlError(httpStatus: 422, code: "rename_failed", message: nsError.localizedDescription)
-        }
+        return ControlError(httpStatus: 422, code: "operation_failed", message: nsError.localizedDescription)
     }
 
     private static func constantTimeEquals(_ lhs: String, _ rhs: String) -> Bool {

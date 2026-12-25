@@ -115,7 +115,7 @@ class FileActionManager: ObservableObject {
     }
     
     /// Reset cancellation flag (called at the start of each new operation)
-    private func resetCancellation() {
+    func resetCancellation() {
         cancellationRequested = false
     }
     
@@ -643,12 +643,19 @@ class FileActionManager: ObservableObject {
         let newPath    = parentPath + "/" + trimmed
 
         // ── Pre-flight: check if the new name already exists on device ─────
+        // Phone storage is usually case-insensitive, so for "a.txt" → "A.txt" the new name
+        // "exists" but is the item itself. That is not a conflict.
+        let isCaseOnlyChange = trimmed.lowercased() == file.name.lowercased()
+        var renamesItself = false
+        if isCaseOnlyChange {
+            renamesItself = await ADBManager.resolvesToSameItem(parent: parentPath, newName: trimmed)
+        }
         let escaped = newPath.replacingOccurrences(of: "'", with: "'\\''")
         let (_, testOut, _) = await Shell.runAsync(
             ADBManager.getADBPath(),
             args: ADBManager.deviceArgs(["shell", "[ -e '\(escaped)' ] && echo 1 || echo 0"])
         )
-        if testOut.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+        if !renamesItself && testOut.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
             throw NSError(
                 domain: "Rename", code: 2,
                 userInfo: [NSLocalizedDescriptionKey:
@@ -663,7 +670,11 @@ class FileActionManager: ObservableObject {
         }
 
         do {
-            try await ADBManager.renameFile(oldPath: file.path, newPath: newPath)
+            if renamesItself {
+                try await ADBManager.renameChangingCase(oldPath: file.path, newPath: newPath)
+            } else {
+                try await ADBManager.renameFile(oldPath: file.path, newPath: newPath)
+            }
             await MainActor.run { isPerformingAction = false; currentAction = "" }
             return newPath
         } catch {
@@ -872,12 +883,25 @@ class FileActionManager: ObservableObject {
         try await executePaste(items: allItems, operation: operation)
     }
 
+    /// What `executePaste` did: destinations written and per-item failures (by source path).
+    struct PasteOutcome {
+        var successDestinations: [String] = []
+        var failures: [(source: String, error: String)] = []
+        var cancelled = false
+    }
+
     /// Execute a resolved list of paste items.
+    /// - Parameter clearsClipboard: false when called for an automation request, which must not
+    ///   touch the user's clipboard.
+    @discardableResult
     private func executePaste(items: [(file: UnifiedFile, dest: String)],
-                              operation: ClipboardOperation) async throws {
+                              operation: ClipboardOperation,
+                              clearsClipboard: Bool = true) async throws -> PasteOutcome {
         guard !items.isEmpty else {
-            await MainActor.run { clipboard.removeAll(); clipboardOperation = .none }
-            return
+            if clearsClipboard {
+                await MainActor.run { clipboard.removeAll(); clipboardOperation = .none }
+            }
+            return PasteOutcome()
         }
 
         let n = items.count
@@ -888,6 +912,7 @@ class FileActionManager: ObservableObject {
 
         var successCount = 0
         var failedItems: [(name: String, error: String)] = []
+        var failedSources: [(source: String, error: String)] = []
         var successPaths: [String] = []
 
         if operation == .cut {
@@ -915,6 +940,18 @@ class FileActionManager: ObservableObject {
                 // Batch failed — fall back to individual moves to identify which ones failed
                 print("⚠️ Batch move failed (code \(code)): \(error) — retrying individually")
                 for (file, destFile) in items {
+                    // The chained command may have moved some items before failing.
+                    let escSrc = FileNameHelper.escapeForSingleQuotedShell(file.path)
+                    let escDst = FileNameHelper.escapeForSingleQuotedShell(destFile)
+                    let (probeCode, probeOut, _) = await Shell.runAsync(
+                        ADBManager.getADBPath(),
+                        args: ADBManager.deviceArgs(["shell", "[ ! -e '\(escSrc)' ] && [ -e '\(escDst)' ] && echo moved || echo pending"])
+                    )
+                    if probeCode == 0 && probeOut.trimmingCharacters(in: .whitespacesAndNewlines) == "moved" {
+                        successPaths.append(destFile)
+                        successCount += 1
+                        continue
+                    }
                     do {
                         try await ADBManager.renameFile(oldPath: file.path, newPath: destFile)
                         successPaths.append(destFile)
@@ -922,6 +959,7 @@ class FileActionManager: ObservableObject {
                     } catch {
                         print("\u{274C} Failed to paste \(file.name): \(error.localizedDescription)")
                         failedItems.append((file.name, error.localizedDescription))
+                        failedSources.append((file.path, error.localizedDescription))
                     }
                 }
             }
@@ -934,9 +972,9 @@ class FileActionManager: ObservableObject {
                         isPerformingAction = false
                         currentAction = ""
                         lastError = "Cancelled after \(successCount) of \(n) items"
-                        if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+                        if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
                     }
-                    return
+                    return PasteOutcome(successDestinations: successPaths, failures: failedSources, cancelled: true)
                 }
                 print("\u{1F4CB} Paste: copy '\(file.path)' \u{2192} '\(destFile)'")
                 do {
@@ -955,12 +993,13 @@ class FileActionManager: ObservableObject {
                             isPerformingAction = false
                             currentAction = ""
                             lastError = "Cancelled after \(successCount) of \(n) items"
-                            if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+                            if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
                         }
-                        return
+                        return PasteOutcome(successDestinations: successPaths, failures: failedSources, cancelled: true)
                     }
                     print("\u{274C} Failed to paste \(file.name): \(error.localizedDescription)")
                     failedItems.append((file.name, error.localizedDescription))
+                    failedSources.append((file.path, error.localizedDescription))
                 }
             }
         }
@@ -977,18 +1016,129 @@ class FileActionManager: ObservableObject {
         await MainActor.run {
             isPerformingAction = false
             currentAction      = ""
-            if successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
+            if clearsClipboard && successCount > 0 { clipboard.removeAll(); clipboardOperation = .none }
             if !failedItems.isEmpty {
                 lastError = "Failed to paste \(failedItems.count) item(s):\n"
                     + failedItems.map { "\($0.name): \($0.error)" }.joined(separator: "\n")
             }
         }
+        return PasteOutcome(successDestinations: successPaths, failures: failedSources)
+    }
+
+    // MARK: - Copy / Move without the clipboard (automation)
+
+    enum TransferConflictPolicy {
+        case fail       // abort before changing anything
+        case skip       // leave the conflicting item where it is
+        case keepBoth   // copy/move under a free "_copy" name
+    }
+
+    struct TransferResult {
+        var done: [(from: String, to: String)] = []
+        var skipped: [String] = []
+        var failed: [(path: String, error: String)] = []
+    }
+
+    /// Copies or moves `items` into `destinationPath` without using or clearing the user's
+    /// clipboard and without showing the conflict dialog. Never overwrites existing items.
+    func transferItems(_ items: [UnifiedFile], to destinationPath: String, move: Bool,
+                       onConflict policy: TransferConflictPolicy) async throws -> TransferResult {
+        var result = TransferResult()
+        guard !items.isEmpty else { return result }
+        await MainActor.run { resetCancellation() }
+
+        let escapedDest = FileNameHelper.escapeForSingleQuotedShell(destinationPath)
+        let mkdir = await Shell.runAsync(ADBManager.getADBPath(),
+                                         args: ADBManager.deviceArgs(["shell", "mkdir -p '\(escapedDest)'"]))
+        guard mkdir.0 == 0 else {
+            throw NSError(domain: "Transfer", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                "Cannot create destination \(destinationPath): \(mkdir.2)"])
+        }
+
+        var ready: [(file: UnifiedFile, dest: String)] = []
+        var conflicts: [(file: UnifiedFile, dest: String)] = []
+        /// Destinations taken by earlier items of this request (lower-cased: phone storage is
+        /// usually case-insensitive), so two same-named sources never land on one path.
+        var claimed = Set<String>()
+
+        for file in items {
+            let baseDest = destinationPath.hasSuffix("/") ? destinationPath + file.name : destinationPath + "/" + file.name
+
+            if file.isDirectory && (destinationPath == file.path || destinationPath.hasPrefix(file.path + "/")) {
+                result.failed.append((file.path, "Cannot \(move ? "move" : "copy") a folder into itself."))
+                continue
+            }
+            if file.path == baseDest {
+                if move {
+                    result.skipped.append(file.path)   // already there
+                } else {
+                    let copyPath = await uniqueCopyPath(original: file.path, inDirectory: destinationPath,
+                                                        isDirectory: file.isDirectory, excluding: claimed)
+                    claimed.insert(copyPath.lowercased())
+                    ready.append((file, copyPath))
+                }
+                continue
+            }
+            if claimed.contains(baseDest.lowercased()) {
+                conflicts.append((file, baseDest))
+                continue
+            }
+            let escaped = FileNameHelper.escapeForSingleQuotedShell(baseDest)
+            let (_, out, _) = await Shell.runAsync(ADBManager.getADBPath(),
+                args: ADBManager.deviceArgs(["shell", "[ -e '\(escaped)' ] && echo 1 || echo 0"]))
+            switch out.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "1":
+                conflicts.append((file, baseDest))
+            case "0":
+                claimed.insert(baseDest.lowercased())
+                ready.append((file, baseDest))
+            default:
+                throw NSError(domain: "Transfer", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    "Could not check \(baseDest) on the device. Nothing was \(move ? "moved" : "copied")."])
+            }
+        }
+
+        if !conflicts.isEmpty {
+            switch policy {
+            case .fail:
+                let names = conflicts.map { $0.file.name }.joined(separator: ", ")
+                throw NSError(domain: "Transfer", code: 2, userInfo: [NSLocalizedDescriptionKey:
+                    "Already in \(destinationPath): \(names). Nothing was \(move ? "moved" : "copied"). " +
+                    "Retry with onConflict skip or keep_both."])
+            case .skip:
+                result.skipped.append(contentsOf: conflicts.map { $0.file.path })
+            case .keepBoth:
+                for conflict in conflicts {
+                    let free = await uniqueCopyPath(original: conflict.dest, inDirectory: destinationPath,
+                                                    isDirectory: conflict.file.isDirectory, excluding: claimed)
+                    claimed.insert(free.lowercased())
+                    ready.append((conflict.file, free))
+                }
+            }
+        }
+
+        let outcome = try await executePaste(items: ready, operation: move ? .cut : .copy, clearsClipboard: false)
+        let failedSources = Set(outcome.failures.map { $0.source })
+        let written = Set(outcome.successDestinations)
+        for item in ready where written.contains(item.dest) && !failedSources.contains(item.file.path) {
+            result.done.append((item.file.path, item.dest))
+        }
+        result.failed.append(contentsOf: outcome.failures.map { (path: $0.source, error: $0.error) })
+        if outcome.cancelled {
+            let handled = Set(result.done.map { $0.from }).union(failedSources)
+            for item in ready where !handled.contains(item.file.path) {
+                result.failed.append((item.file.path, "Cancelled"))
+            }
+        }
+        return result
     }
     
     /// Generates a guaranteed-unique destination path for "Keep Both".
     /// Probes the device via ADB: photo.jpg → photo_copy.jpg → photo_copy_2.jpg → …
     /// Caps at 99 iterations as a safety net.
-    private func uniqueCopyPath(original: String, inDirectory dir: String, isDirectory: Bool) async -> String {
+    /// - Parameter excluding: lower-cased paths already claimed by other items in the same operation.
+    private func uniqueCopyPath(original: String, inDirectory dir: String, isDirectory: Bool,
+                                excluding: Set<String> = []) async -> String {
         let nsPath    = original as NSString
         let ext       = isDirectory ? "" : nsPath.pathExtension
         let nameNoExt = isDirectory
@@ -1002,18 +1152,23 @@ class FileActionManager: ObservableObject {
             ext.isEmpty ? base + nameNoExt + suffix : base + nameNoExt + suffix + "." + ext
         }
 
+        // A name is free only if no other item claimed it and the device confirms it is absent
+        // ("0"); a failed probe is treated as taken so we never overwrite by accident.
+        func isFree(_ path: String) async -> Bool {
+            guard !excluding.contains(path.lowercased()) else { return false }
+            let esc = FileNameHelper.escapeForSingleQuotedShell(path)
+            let (_, out, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc)' ] && echo 1 || echo 0"]))
+            return out.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
+        }
+
         // First try: name_copy[.ext]
         let first = candidate("_copy")
-        let esc1  = first.replacingOccurrences(of: "'", with: "'\''") 
-        let (_, out1, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc1)' ] && echo 1 || echo 0"]))
-        if out1.trimmingCharacters(in: .whitespacesAndNewlines) != "1" { return first }
+        if await isFree(first) { return first }
 
         // Subsequent tries: name_copy_2[.ext], name_copy_3[.ext], …
         for n in 2...99 {
             let path = candidate("_copy_\(n)")
-            let esc  = path.replacingOccurrences(of: "'", with: "'\''") 
-            let (_, out, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc)' ] && echo 1 || echo 0"]))
-            if out.trimmingCharacters(in: .whitespacesAndNewlines) != "1" { return path }
+            if await isFree(path) { return path }
         }
 
         // Fallback: timestamp-based name (practically impossible to collide)

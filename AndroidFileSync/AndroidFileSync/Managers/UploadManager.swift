@@ -262,6 +262,15 @@ struct UploadQueueItem {
         updateTimer = nil
     }
     
+    /// Publishes the final count. The timer that normally does this stops when the batch ends,
+    /// so files finished since its last tick would otherwise never be counted.
+    private func publishFinalBatchCount() {
+        progressLock.lock()
+        let completed = internalBatchCompleted
+        progressLock.unlock()
+        if completed != batchCompleted { batchCompleted = completed }
+    }
+
     private func flushUIUpdates() {
         progressLock.lock()
         let updates = backgroundProgress
@@ -1179,6 +1188,7 @@ struct UploadQueueItem {
             self.internalActiveUploads.removeAll()
             self.pendingRemovals.removeAll()
             self.activeUploads.removeAll()
+            self.publishFinalBatchCount()
             self.isBatchUploading = false
             self.stopTimerIfNeeded()
             self.downloadManager?.forceReevaluateConcurrencyLimit()
