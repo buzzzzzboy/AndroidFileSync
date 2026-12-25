@@ -643,12 +643,19 @@ class FileActionManager: ObservableObject {
         let newPath    = parentPath + "/" + trimmed
 
         // ── Pre-flight: check if the new name already exists on device ─────
+        // Phone storage is usually case-insensitive, so for "a.txt" → "A.txt" the new name
+        // "exists" but is the item itself. That is not a conflict.
+        let isCaseOnlyChange = trimmed.lowercased() == file.name.lowercased()
+        var renamesItself = false
+        if isCaseOnlyChange {
+            renamesItself = await ADBManager.resolvesToSameItem(parent: parentPath, newName: trimmed)
+        }
         let escaped = newPath.replacingOccurrences(of: "'", with: "'\\''")
         let (_, testOut, _) = await Shell.runAsync(
             ADBManager.getADBPath(),
             args: ADBManager.deviceArgs(["shell", "[ -e '\(escaped)' ] && echo 1 || echo 0"])
         )
-        if testOut.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+        if !renamesItself && testOut.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
             throw NSError(
                 domain: "Rename", code: 2,
                 userInfo: [NSLocalizedDescriptionKey:
@@ -663,7 +670,11 @@ class FileActionManager: ObservableObject {
         }
 
         do {
-            try await ADBManager.renameFile(oldPath: file.path, newPath: newPath)
+            if renamesItself {
+                try await ADBManager.renameChangingCase(oldPath: file.path, newPath: newPath)
+            } else {
+                try await ADBManager.renameFile(oldPath: file.path, newPath: newPath)
+            }
             await MainActor.run { isPerformingAction = false; currentAction = "" }
             return newPath
         } catch {

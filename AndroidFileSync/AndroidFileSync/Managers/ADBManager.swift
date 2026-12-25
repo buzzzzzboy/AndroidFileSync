@@ -2932,6 +2932,38 @@ class ADBManager {
         }
     }
     
+    /// True when `newName` exists in `parent` only because the storage ignores case, i.e. the
+    /// folder has no entry spelled exactly `newName`. Any doubt (failed probe, missing folder)
+    /// returns false, so the caller treats the name as taken.
+    static func resolvesToSameItem(parent: String, newName: String) async -> Bool {
+        let dir = FileNameHelper.escapeForSingleQuotedShell(parent)
+        let name = FileNameHelper.escapeForSingleQuotedShell(newName)
+        let command = "cd '\(dir)' && [ -e './\(name)' ] && " +
+            "( for f in * .*; do [ \"$f\" = '\(name)' ] && exit 1; done; exit 0 ) && echo same || echo other"
+        let (code, out, _) = await Shell.runAsync(getADBPath(), args: deviceArgs(["shell", command]))
+        return code == 0 && out.trimmingCharacters(in: .whitespacesAndNewlines) == "same"
+    }
+
+    /// Changes only the letter case of an item's name on case-insensitive storage. A direct `mv`
+    /// would move a folder into itself, or do nothing, so this goes through a temporary name and
+    /// puts the original name back if the second step fails.
+    static func renameChangingCase(oldPath: String, newPath: String) async throws {
+        let parent = (oldPath as NSString).deletingLastPathComponent
+        let tempPath = parent + "/.afs_rename_" + UUID().uuidString
+        try await renameFile(oldPath: oldPath, newPath: tempPath)
+        do {
+            try await renameFile(oldPath: tempPath, newPath: newPath)
+        } catch {
+            do {
+                try await renameFile(oldPath: tempPath, newPath: oldPath)
+            } catch {
+                throw NSError(domain: "ADB", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    "The rename was interrupted. The item is currently named \(tempPath)."])
+            }
+            throw error
+        }
+    }
+
     /// Renames or moves a file/folder on the Android device
     /// - Parameters:
     ///   - oldPath: Current path of the file/folder
