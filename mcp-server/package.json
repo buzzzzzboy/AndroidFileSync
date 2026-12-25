@@ -1,0 +1,26 @@
+{
+  "name": "androidfilesync-mcp",
+  "version": "0.1.0",
+  "description": "MCP server that drives the AndroidFileSync macOS app (rename files on a connected Android device).",
+  "type": "module",
+  "license": "SEE LICENSE IN ../LICENSE",
+  "private": true,
+  "bin": {
+    "androidfilesync-mcp": "src/index.js"
+  },
+  "main": "src/index.js",
+  "files": [
+    "src"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "start": "node src/index.js",
+    "test": "node --test test/*.test.js"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.3",
+    "zod": "^4.6.7"
+  }
+}

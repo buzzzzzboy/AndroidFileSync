@@ -36,6 +36,7 @@
 				Managers/AndroidStorageAccess.swift,
 				Managers/AppManager.swift,
 				Managers/ConnectionHealthMonitor.swift,
+				Managers/ControlServer.swift,
 				Managers/DeviceManager.swift,
 				Managers/DonationPromptManager.swift,
 				Managers/DownloadManager.swift,

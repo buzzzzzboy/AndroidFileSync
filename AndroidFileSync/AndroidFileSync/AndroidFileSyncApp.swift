@@ -22,6 +22,8 @@ struct AndroidFileSyncApp: App {
     @StateObject private var deviceManager = DeviceManager()
     @StateObject private var downloadManager = DownloadManager()
     @StateObject private var uploadManager = UploadManager()
+    /// Lets the local MCP server (mcp-server/) drive the app. Off by default.
+    @AppStorage(ControlServer.enabledDefaultsKey) private var mcpControlEnabled = false
     
     var body: some Scene {
         WindowGroup {
@@ -40,6 +42,14 @@ struct AndroidFileSyncApp: App {
         .windowResizability(.contentMinSize)
         .windowToolbarStyle(.unified(showsTitle: true))
         .windowStyle(.titleBar)
+        .commands {
+            CommandGroup(after: .appSettings) {
+                Toggle("Allow MCP Control", isOn: $mcpControlEnabled)
+                    .onChange(of: mcpControlEnabled) { _ in
+                        ControlServer.shared.applyPreference()
+                    }
+            }
+        }
     }
 }
 
@@ -77,6 +87,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         AppLogger.log("🚀 AndroidFileSync started successfully on macOS.")
         AppLogger.log("🔏 [AppIdentity] \(AppCodeSigning.diagnosticDescription)",
                       level: AppCodeSigning.hasAppleIdentity ? .info : .warning)
+        ControlServer.shared.applyPreference()
         guard let window = NSApp.windows.first,
               let contentView = window.contentView else {
             return
@@ -125,6 +136,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        ControlServer.shared.stop()
         removeLocalKeyMonitor()
         terminationTimer?.invalidate()
         terminationTimer = nil
