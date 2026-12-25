@@ -625,7 +625,9 @@ class FileActionManager: ObservableObject {
     /// - Parameters:
     ///   - file: The file to rename
     ///   - newName: The new name for the file
-    func renameFile(_ file: UnifiedFile, to newName: String) async throws {
+    /// - Returns: The item's path after the rename (unchanged if the name was the same).
+    @discardableResult
+    func renameFile(_ file: UnifiedFile, to newName: String) async throws -> String {
         // ── Guard: empty name ──────────────────────────────────────────────
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -634,7 +636,7 @@ class FileActionManager: ObservableObject {
         }
 
         // ── Guard: same name (no-op) ───────────────────────────────────────
-        guard trimmed != file.name else { return }
+        guard trimmed != file.name else { return file.path }
 
         // ── Construct new path ─────────────────────────────────────────────
         let parentPath = (file.path as NSString).deletingLastPathComponent
@@ -663,6 +665,7 @@ class FileActionManager: ObservableObject {
         do {
             try await ADBManager.renameFile(oldPath: file.path, newPath: newPath)
             await MainActor.run { isPerformingAction = false; currentAction = "" }
+            return newPath
         } catch {
             let formattedError = NSError(
                 domain: "Rename",

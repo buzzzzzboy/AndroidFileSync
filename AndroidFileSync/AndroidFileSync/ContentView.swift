@@ -873,6 +873,7 @@ struct ContentView: View {
             appManager.operationEngine.deviceManager = deviceManager
             appManager.operationEngine.uploadManager = uploadManager
             appManager.operationEngine.downloadManager = downloadManager
+            registerControlHandlers()
         }
         .onDrop(of: [.fileURL], isTargeted: nil) { providers in
             var fileURLs: [URL] = []
@@ -2050,6 +2051,33 @@ struct ContentView: View {
         }
     }
     
+    // MARK: - MCP Control
+
+    /// Exposes UI-backed actions to the local MCP control server (see ControlServer.swift).
+    /// Actions go through the same managers as the UI, so the file list refreshes as usual.
+    private func registerControlHandlers() {
+        let bridge = AppControlBridge.shared
+        bridge.statusProvider = {
+            AppControlBridge.Status(
+                connected: deviceManager.isConnected,
+                deviceName: deviceManager.deviceName,
+                deviceSerial: ADBManager.activeDeviceSerial,
+                connectionType: deviceManager.connectionType.rawValue,
+                currentPath: currentPath
+            )
+        }
+        bridge.renameHandler = { path, newName in
+            guard deviceManager.isConnected else { throw ControlError.notConnected }
+            let file = files.first(where: { $0.path == path })
+                ?? UnifiedFile(name: (path as NSString).lastPathComponent, path: path,
+                               isDirectory: false, size: 0)
+            let newPath = try await fileActionManager.renameFile(file, to: newName)
+            ADBManager.invalidateFolderSizeCache()
+            await loadFiles()
+            return newPath
+        }
+    }
+
     private func handleRename(_ file: UnifiedFile, newName: String) {
         Task {
             do {
