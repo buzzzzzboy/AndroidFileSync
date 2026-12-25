@@ -163,12 +163,24 @@ extension ControlValidation {
 
     /// Refuses storage roots and the app's own Trash folder for trash / move / rename operations.
     static func ensureModifiable(_ path: String) throws {
-        if path == "/sdcard" || path == "/storage" || path == "/storage/emulated"
+        let components = path.split(separator: "/")
+        let isStorageVolume = components.count == 2 && components[0] == "storage"   // /storage/XXXX-XXXX (SD card)
+        if path == "/sdcard" || path == "/storage" || path == "/storage/emulated" || isStorageVolume
             || AndroidStorageAccess.storageRoot(for: path) == path {
             throw ControlError.badRequest("Refusing to modify the storage root \(path).")
         }
         if path.contains("/.AndroidFileSync_Trash") {
             throw ControlError.badRequest("Items inside the app's Trash are managed with list_trash / restore_from_trash.")
+        }
+    }
+
+    /// Refuses requests where one path is inside another requested path: moving the folder
+    /// first would make the inner item fail and leave the batch half done.
+    static func rejectNested(_ paths: [String]) throws {
+        for path in paths {
+            if let outer = paths.first(where: { path.hasPrefix($0 + "/") }) {
+                throw ControlError.badRequest("\(path) is inside \(outer), which is also listed. List only \(outer).")
+            }
         }
     }
 
@@ -219,9 +231,9 @@ enum ControlDevice {
     }
 
     static func list(_ path: String, includeHidden: Bool) async throws -> [ControlEntry] {
-        let kind = await kind(of: path)
-        guard kind.exists else { throw ControlError(httpStatus: 404, code: "not_found", message: "\(path) does not exist on the device.") }
-        guard kind.isDirectory else { throw ControlError.badRequest("\(path) is a file, not a folder.") }
+        let info = await kind(of: path)
+        guard info.exists else { throw ControlError(httpStatus: 404, code: "not_found", message: "\(path) does not exist on the device.") }
+        guard info.isDirectory else { throw ControlError.badRequest("\(path) is a file, not a folder.") }
         let files = try await ADBManager.listFiles(path: path)
         return files
             .filter { $0.name != "." && $0.name != ".." && (includeHidden || !$0.name.hasPrefix(".")) }

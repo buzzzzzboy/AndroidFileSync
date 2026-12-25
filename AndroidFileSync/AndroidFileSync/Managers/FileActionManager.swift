@@ -115,7 +115,7 @@ class FileActionManager: ObservableObject {
     }
     
     /// Reset cancellation flag (called at the start of each new operation)
-    private func resetCancellation() {
+    func resetCancellation() {
         cancellationRequested = false
     }
     
@@ -929,6 +929,18 @@ class FileActionManager: ObservableObject {
                 // Batch failed — fall back to individual moves to identify which ones failed
                 print("⚠️ Batch move failed (code \(code)): \(error) — retrying individually")
                 for (file, destFile) in items {
+                    // The chained command may have moved some items before failing.
+                    let escSrc = FileNameHelper.escapeForSingleQuotedShell(file.path)
+                    let escDst = FileNameHelper.escapeForSingleQuotedShell(destFile)
+                    let (probeCode, probeOut, _) = await Shell.runAsync(
+                        ADBManager.getADBPath(),
+                        args: ADBManager.deviceArgs(["shell", "[ ! -e '\(escSrc)' ] && [ -e '\(escDst)' ] && echo moved || echo pending"])
+                    )
+                    if probeCode == 0 && probeOut.trimmingCharacters(in: .whitespacesAndNewlines) == "moved" {
+                        successPaths.append(destFile)
+                        successCount += 1
+                        continue
+                    }
                     do {
                         try await ADBManager.renameFile(oldPath: file.path, newPath: destFile)
                         successPaths.append(destFile)
@@ -1022,6 +1034,7 @@ class FileActionManager: ObservableObject {
                        onConflict policy: TransferConflictPolicy) async throws -> TransferResult {
         var result = TransferResult()
         guard !items.isEmpty else { return result }
+        await MainActor.run { resetCancellation() }
 
         let escapedDest = FileNameHelper.escapeForSingleQuotedShell(destinationPath)
         let mkdir = await Shell.runAsync(ADBManager.getADBPath(),
@@ -1033,6 +1046,9 @@ class FileActionManager: ObservableObject {
 
         var ready: [(file: UnifiedFile, dest: String)] = []
         var conflicts: [(file: UnifiedFile, dest: String)] = []
+        /// Destinations taken by earlier items of this request (lower-cased: phone storage is
+        /// usually case-insensitive), so two same-named sources never land on one path.
+        var claimed = Set<String>()
 
         for file in items {
             let baseDest = destinationPath.hasSuffix("/") ? destinationPath + file.name : destinationPath + "/" + file.name
@@ -1046,18 +1062,28 @@ class FileActionManager: ObservableObject {
                     result.skipped.append(file.path)   // already there
                 } else {
                     let copyPath = await uniqueCopyPath(original: file.path, inDirectory: destinationPath,
-                                                        isDirectory: file.isDirectory)
+                                                        isDirectory: file.isDirectory, excluding: claimed)
+                    claimed.insert(copyPath.lowercased())
                     ready.append((file, copyPath))
                 }
+                continue
+            }
+            if claimed.contains(baseDest.lowercased()) {
+                conflicts.append((file, baseDest))
                 continue
             }
             let escaped = FileNameHelper.escapeForSingleQuotedShell(baseDest)
             let (_, out, _) = await Shell.runAsync(ADBManager.getADBPath(),
                 args: ADBManager.deviceArgs(["shell", "[ -e '\(escaped)' ] && echo 1 || echo 0"]))
-            if out.trimmingCharacters(in: .whitespacesAndNewlines) == "1" {
+            switch out.trimmingCharacters(in: .whitespacesAndNewlines) {
+            case "1":
                 conflicts.append((file, baseDest))
-            } else {
+            case "0":
+                claimed.insert(baseDest.lowercased())
                 ready.append((file, baseDest))
+            default:
+                throw NSError(domain: "Transfer", code: 1, userInfo: [NSLocalizedDescriptionKey:
+                    "Could not check \(baseDest) on the device. Nothing was \(move ? "moved" : "copied")."])
             }
         }
 
@@ -1073,7 +1099,8 @@ class FileActionManager: ObservableObject {
             case .keepBoth:
                 for conflict in conflicts {
                     let free = await uniqueCopyPath(original: conflict.dest, inDirectory: destinationPath,
-                                                    isDirectory: conflict.file.isDirectory)
+                                                    isDirectory: conflict.file.isDirectory, excluding: claimed)
+                    claimed.insert(free.lowercased())
                     ready.append((conflict.file, free))
                 }
             }
@@ -1098,7 +1125,9 @@ class FileActionManager: ObservableObject {
     /// Generates a guaranteed-unique destination path for "Keep Both".
     /// Probes the device via ADB: photo.jpg → photo_copy.jpg → photo_copy_2.jpg → …
     /// Caps at 99 iterations as a safety net.
-    private func uniqueCopyPath(original: String, inDirectory dir: String, isDirectory: Bool) async -> String {
+    /// - Parameter excluding: lower-cased paths already claimed by other items in the same operation.
+    private func uniqueCopyPath(original: String, inDirectory dir: String, isDirectory: Bool,
+                                excluding: Set<String> = []) async -> String {
         let nsPath    = original as NSString
         let ext       = isDirectory ? "" : nsPath.pathExtension
         let nameNoExt = isDirectory
@@ -1112,18 +1141,23 @@ class FileActionManager: ObservableObject {
             ext.isEmpty ? base + nameNoExt + suffix : base + nameNoExt + suffix + "." + ext
         }
 
+        // A name is free only if no other item claimed it and the device confirms it is absent
+        // ("0"); a failed probe is treated as taken so we never overwrite by accident.
+        func isFree(_ path: String) async -> Bool {
+            guard !excluding.contains(path.lowercased()) else { return false }
+            let esc = FileNameHelper.escapeForSingleQuotedShell(path)
+            let (_, out, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc)' ] && echo 1 || echo 0"]))
+            return out.trimmingCharacters(in: .whitespacesAndNewlines) == "0"
+        }
+
         // First try: name_copy[.ext]
         let first = candidate("_copy")
-        let esc1  = first.replacingOccurrences(of: "'", with: "'\''") 
-        let (_, out1, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc1)' ] && echo 1 || echo 0"]))
-        if out1.trimmingCharacters(in: .whitespacesAndNewlines) != "1" { return first }
+        if await isFree(first) { return first }
 
         // Subsequent tries: name_copy_2[.ext], name_copy_3[.ext], …
         for n in 2...99 {
             let path = candidate("_copy_\(n)")
-            let esc  = path.replacingOccurrences(of: "'", with: "'\''") 
-            let (_, out, _) = await Shell.runAsync(adb, args: ADBManager.deviceArgs(["shell", "[ -e '\(esc)' ] && echo 1 || echo 0"]))
-            if out.trimmingCharacters(in: .whitespacesAndNewlines) != "1" { return path }
+            if await isFree(path) { return path }
         }
 
         // Fallback: timestamp-based name (practically impossible to collide)

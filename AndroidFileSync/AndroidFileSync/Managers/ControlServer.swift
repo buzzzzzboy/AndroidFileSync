@@ -24,7 +24,7 @@ import Security
 // MARK: - Bridge to live UI state
 
 /// A route handler: receives the raw JSON body, returns a value to encode as the reply.
-typealias ControlHandler = (_ body: Data) async throws -> any Encodable
+typealias ControlHandler = @MainActor (_ body: Data) async throws -> any Encodable
 
 /// ContentView owns the managers and the current folder, so it registers the handlers
 /// that the control server calls. Running actions through the same managers as the UI
@@ -104,7 +104,8 @@ nonisolated enum ControlValidation {
         guard !components.contains("..") && !components.contains(".") else {
             throw ControlError.badRequest("`path` must not contain '.' or '..' components.")
         }
-        return path
+        // Collapse "//" so checks like ensureModifiable see the canonical form.
+        return "/" + components.joined(separator: "/")
     }
 
     /// Validates a new file name: a single path component, never a path.
@@ -179,6 +180,12 @@ final class ControlServer {
             AppLogger.log("❌ [MCPControl] Could not create listener: \(error)", level: .error)
             listener = nil
         }
+    }
+
+    /// Used at quit: a duplicate instance that never started must not delete the running
+    /// instance's discovery file.
+    func stopIfRunning() {
+        if listener != nil { stop() }
     }
 
     func stop() {

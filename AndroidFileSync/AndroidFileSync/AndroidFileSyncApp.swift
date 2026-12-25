@@ -136,7 +136,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        ControlServer.shared.stop()
+        ControlServer.shared.stopIfRunning()
         removeLocalKeyMonitor()
         terminationTimer?.invalidate()
         terminationTimer = nil

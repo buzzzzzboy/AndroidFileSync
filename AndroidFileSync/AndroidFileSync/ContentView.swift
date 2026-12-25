@@ -2472,6 +2472,7 @@ extension ContentView {
             try requireControlDevice()
             let paths = try ControlValidation.devicePaths(req.paths)
             for path in paths { try ControlValidation.ensureModifiable(path) }
+            try ControlValidation.rejectNested(paths)
 
             var failed: [ControlFailure] = []
             var targets: [UnifiedFile] = []
@@ -2480,16 +2481,21 @@ extension ContentView {
                     failed.append(ControlFailure(item: path, error: controlMessage(error)))
                 }
             }
+            // deleteFiles records per-item errors instead of throwing. Count an item as trashed
+            // only if a restorable Trash record was written for it.
+            let recordsBefore = Set(fileActionManager.trashedItems.map(\.id))
             if !targets.isEmpty {
+                fileActionManager.resetCancellation()
                 try await fileActionManager.deleteFiles(targets, permanent: false)
             }
-            // deleteFiles records per-item errors instead of throwing: verify on the device.
+            let recorded = Set(fileActionManager.trashedItems.filter { !recordsBefore.contains($0.id) }.map(\.originalPath))
             var trashed: [String] = []
             for file in targets {
-                if await ControlDevice.exists(file.path) {
-                    failed.append(ControlFailure(item: file.path, error: "Could not move to Trash."))
-                } else {
+                if recorded.contains(file.path) {
                     trashed.append(file.path)
+                } else {
+                    let error = fileActionManager.activeDeletions.first(where: { $0.filePath == file.path })?.error
+                    failed.append(ControlFailure(item: file.path, error: error ?? "Could not move to Trash."))
                 }
             }
             await refreshAfterControlAction()
@@ -2540,6 +2546,7 @@ extension ContentView {
                 try requireControlDevice()
                 let paths = try ControlValidation.devicePaths(req.paths)
                 if move { for path in paths { try ControlValidation.ensureModifiable(path) } }
+                try ControlValidation.rejectNested(paths)
                 let destination = try ControlValidation.devicePath(req.destination)
                 let policy = try ControlConflictPolicy.parse(req.onConflict, allowed: [.fail, .skip, .keepBoth])
 
@@ -2689,7 +2696,7 @@ extension ContentView {
         // Two requested items landing on the same Mac path: keep the first.
         var seen = Set<String>()
         plan = plan.filter { item in
-            if seen.insert(item.localPath).inserted { return true }
+            if seen.insert(item.localPath.lowercased()).inserted { return true }   // default Mac volumes are case-insensitive
             failed.append(ControlFailure(item: item.devicePath, error: "Another requested item is also saved as \(item.localPath)."))
             return false
         }
@@ -2745,17 +2752,21 @@ extension ContentView {
             if isDir.boolValue {
                 let remoteBase = ControlValidation.join(destination, url.lastPathComponent)
                 remoteDirs.insert(remoteBase)
-                guard let enumerator = fm.enumerator(at: url, includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey]) else {
+                // Enumerate by relative path from the resolved folder, so /tmp → /private/tmp and
+                // symlinked folders still give correct relative paths.
+                let real = (local as NSString).resolvingSymlinksInPath
+                guard let enumerator = fm.enumerator(atPath: real) else {
                     failed.append(ControlFailure(item: local, error: "Cannot read folder."))
                     continue
                 }
-                for case let fileURL as URL in enumerator {
-                    guard let rv = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
-                          rv.isRegularFile == true else { continue }
-                    let relative = String(fileURL.path.dropFirst(url.path.count + 1))
+                for case let relative as String in enumerator {
+                    let full = (real as NSString).appendingPathComponent(relative)
+                    guard let attrs = try? fm.attributesOfItem(atPath: full),
+                          attrs[.type] as? FileAttributeType == .typeRegular else { continue }
                     let remoteDir = (ControlValidation.join(remoteBase, relative) as NSString).deletingLastPathComponent
                     remoteDirs.insert(remoteDir)
-                    items.append((fileURL.path, fileURL.lastPathComponent, UInt64(rv.fileSize ?? 0), remoteDir))
+                    items.append((full, (relative as NSString).lastPathComponent,
+                                  (attrs[.size] as? UInt64) ?? 0, remoteDir))
                 }
             } else {
                 let size = (try? fm.attributesOfItem(atPath: local)[.size] as? UInt64) ?? 0
@@ -2767,6 +2778,15 @@ extension ContentView {
             ControlValidation.join(item.devicePath, FileNameHelper.getSafeFilename(item.fileName).safe)
         }
 
+        // Two local files mapping to the same device path (same name, or names that sanitize
+        // alike): keep the first, report the rest.
+        var seenDevicePaths = Set<String>()
+        items = items.filter { item in
+            if seenDevicePaths.insert(fullDevicePath(item).lowercased()).inserted { return true }
+            failed.append(ControlFailure(item: item.localPath, error: "Another requested file is also uploaded as \(fullDevicePath(item))."))
+            return false
+        }
+
         // Conflict check on the device, in chunks (same approach as handleUpload).
         var conflicting = Set<String>()
         let allDevicePaths = items.map(fullDevicePath)
@@ -2776,7 +2796,11 @@ extension ContentView {
                 let escaped = FileNameHelper.escapeForSingleQuotedShell(path)
                 return "[ -e '\(escaped)' ] && echo '\(escaped)'"
             }.joined(separator: "; ")
-            let (_, out, _) = await Shell.runAsync(ADBManager.getADBPath(), args: ADBManager.deviceArgs(["shell", checks + "; true"]))
+            let (code, out, err) = await Shell.runAsync(ADBManager.getADBPath(), args: ADBManager.deviceArgs(["shell", checks + "; true"]))
+            guard code == 0 else {
+                throw ControlError(httpStatus: 422, code: "operation_failed",
+                                   message: "Could not check the destination on the device (\(err.trimmingCharacters(in: .whitespacesAndNewlines))). Nothing was uploaded.")
+            }
             for line in out.split(separator: "\n") {
                 let path = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !path.isEmpty { conflicting.insert(path) }
